@@ -1,0 +1,9 @@
+/// `net.p2p`: pure-Ferro, zero-vtable peer-to-peer transport
+/// (`@ferro/net-p2p@1`).
+Package {
+    name: "net.p2p"
+    src: "."
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random]
+    deps: []
+}
