@@ -1,0 +1,15 @@
+/// `net.p2p.verify`: deterministic NAT topology matrix & invariant model checker
+/// (`@ferro/net-p2p-verify@1`).
+Package {
+    name: "net.p2p.verify"
+    src: "."
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "net.p2p.core" },
+        Dep { name: "net.p2p.ice" },
+        Dep { name: "net.p2p.dtls" },
+        Dep { name: "net.p2p.conn" },
+        Dep { name: "net.p2p.pair" }
+    ]
+}

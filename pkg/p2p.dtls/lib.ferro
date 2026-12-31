@@ -1,0 +1,187 @@
+// Ferro Net P2P DTLS 1.2 — 64-bit replay window, stateless HVR cookie, audited-crypto-only gate.
+namespace net.p2p.dtls;
+
+pub fn dtls_contract_id() -> str { "@ferro/net-p2p-dtls@1" }
+pub fn dtls_provider_awslc() -> u8 { 1u8 }
+pub fn dtls_provider_unaudited() -> u8 { 2u8 }
+pub fn dtls_cipher_aes_128_gcm() -> u16 { 0xc02fu16 }
+pub fn dtls_cipher_chacha20_poly1305() -> u16 { 0xcca8u16 }
+
+@derive(Copy)
+pub struct DtlsReplayWindow {
+    pub initialized: bool,
+    pub max_seq: u64,
+    pub bitmap: u64,
+}
+
+// Fail-closed: unconditionally reject Unaudited crypto (including on wasm32).
+pub fn dtls_select_crypto_provider(provider_id: u8, is_wasm32: bool) -> Result<u8, str> {
+    if provider_id == dtls_provider_unaudited() {
+        return Result<u8, str>.Err("dtls: crypto.Unaudited is strictly forbidden in production and wasm32")
+    }
+    if provider_id != dtls_provider_awslc() {
+        return Result<u8, str>.Err("dtls: unsupported crypto provider")
+    }
+    if is_wasm32 {
+        return Result<u8, str>.Err("dtls: audited wasm32 crypto backend required before enabling DTLS")
+    }
+    Result<u8, str>.Ok(dtls_provider_awslc())
+}
+
+pub fn dtls_is_allowed_cipher(cipher: u16) -> bool {
+    cipher == dtls_cipher_aes_128_gcm() || cipher == dtls_cipher_chacha20_poly1305()
+}
+
+pub fn dtls_replay_new() -> DtlsReplayWindow {
+    DtlsReplayWindow { initialized: false, max_seq: 0u64, bitmap: 0u64 }
+}
+
+// Strict 64-bit sliding anti-replay window: rejects duplicates and seq < max_seq - 63.
+pub fn dtls_replay_check_and_mark(mut w: DtlsReplayWindow, seq: u64) -> bool {
+    if seq >= 0x0001000000000000u64 { return false } // DTLS 48-bit sequence limit
+    if !w.initialized {
+        w.initialized = true
+        w.max_seq = seq
+        w.bitmap = 1u64
+        return true
+    }
+    if seq > w.max_seq {
+        let diff: u64 = seq - w.max_seq
+        if diff >= 64u64 {
+            w.bitmap = 1u64
+        } else {
+            w.bitmap = (w.bitmap << diff) | 1u64
+        }
+        w.max_seq = seq
+        return true
+    }
+    let delta: u64 = w.max_seq - seq
+    if delta >= 64u64 { return false }
+    let mask: u64 = 1u64 << delta
+    if (w.bitmap & mask) != 0u64 { return false }
+    w.bitmap = w.bitmap | mask
+    true
+}
+
+pub fn dtls_hvr_cookie(secret: [u8; 32], client_addr: [u8], client_random: [u8]) -> [u8; 32] {
+    let sb: Bytes = Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 { sb.push_byte(secret[i]); i = i + 1u64 }
+    let msg: Bytes = Bytes.with_capacity(8u64 + client_addr.len() + client_random.len())
+    let al: u64 = client_addr.len()
+    msg.push_byte(((al >> 24u64) & 255u64).to_u8())
+    msg.push_byte(((al >> 16u64) & 255u64).to_u8())
+    msg.push_byte(((al >> 8u64) & 255u64).to_u8())
+    msg.push_byte((al & 255u64).to_u8())
+    let a: u64 = 0u64
+    while a < al { msg.push_byte(client_addr[a]); a = a + 1u64 }
+    let rl: u64 = client_random.len()
+    msg.push_byte(((rl >> 24u64) & 255u64).to_u8())
+    msg.push_byte(((rl >> 16u64) & 255u64).to_u8())
+    msg.push_byte(((rl >> 8u64) & 255u64).to_u8())
+    msg.push_byte((rl & 255u64).to_u8())
+    let r: u64 = 0u64
+    while r < rl { msg.push_byte(client_random[r]); r = r + 1u64 }
+    pcore_hmac_sha256(sb.view_of(), msg.view_of())
+}
+
+pub fn dtls_verify_hvr_cookie(secret: [u8; 32], client_addr: [u8], client_random: [u8], candidate: [u8; 32]) -> bool {
+    let expected: [u8; 32] = dtls_hvr_cookie(secret, client_addr, client_random)
+    pcore_ct_eq_32(expected, candidate)
+}
+
+pub struct DtlsRecord {
+    pub content_type: u8,
+    pub epoch: u16,
+    pub seq48: u64,
+    pub payload: Bytes,
+}
+
+pub fn dtls_encode_record(content_type: u8, epoch: u16, seq48: u64, payload: [u8]) -> Result<Bytes, str> {
+    if content_type < 20u8 || content_type > 25u8 {
+        return Result<Bytes, str>.Err("dtls: invalid content_type")
+    }
+    if seq48 >= 0x0001000000000000u64 {
+        return Result<Bytes, str>.Err("dtls: sequence number exceeds 48 bits")
+    }
+    if payload.len() > 16384u64 {
+        return Result<Bytes, str>.Err("dtls: record payload exceeds 16384 bytes")
+    }
+    let out: Bytes = Bytes.with_capacity(13u64 + payload.len())
+    out.push_byte(content_type)
+    out.push_byte(0xfeu8)
+    out.push_byte(0xfdu8) // DTLS 1.2 version
+    out.push_byte(((epoch.to_u32() >> 8u32) & 255u32).to_u8())
+    out.push_byte((epoch.to_u32() & 255u32).to_u8())
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let shift: u64 = (5u64 - si) * 8u64
+        out.push_byte(((seq48 >> shift) & 255u64).to_u8())
+        si = si + 1u64
+    }
+    out.push_byte(((payload.len() >> 8u64) & 255u64).to_u8())
+    out.push_byte((payload.len() & 255u64).to_u8())
+    let i: u64 = 0u64
+    while i < payload.len() { out.push_byte(payload[i]); i = i + 1u64 }
+    Result<Bytes, str>.Ok(out)
+}
+
+pub fn dtls_decode_record(pkt: [u8]) -> Result<DtlsRecord, str> {
+    if pkt.len() < 13u64 { return Result<DtlsRecord, str>.Err("dtls: record shorter than 13 bytes") }
+    let ct: u8 = pkt[0]
+    if ct < 20u8 || ct > 25u8 { return Result<DtlsRecord, str>.Err("dtls: invalid content_type") }
+    if pkt[1] != 0xfeu8 || pkt[2] != 0xfdu8 {
+        return Result<DtlsRecord, str>.Err("dtls: unsupported version (DTLS 1.2 0xfefd required)")
+    }
+    let epoch: u16 = ((pkt[3].to_u32() << 8u32) | pkt[4].to_u32()).to_u16()
+    let seq: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 6u64 {
+        seq = (seq << 8u64) | pkt[5u64 + si].to_u64()
+        si = si + 1u64
+    }
+    let plen: u64 = (pkt[11].to_u64() << 8u64) | pkt[12].to_u64()
+    if plen > 16384u64 || 13u64 + plen != pkt.len() {
+        return Result<DtlsRecord, str>.Err("dtls: invalid or truncated record length")
+    }
+    let pay: Bytes = Bytes.with_capacity(plen)
+    let i: u64 = 0u64
+    while i < plen { pay.push_byte(pkt[13u64 + i]); i = i + 1u64 }
+    Result<DtlsRecord, str>.Ok(DtlsRecord { content_type: ct, epoch: epoch, seq48: seq, payload: pay })
+}
+
+test "p2p_dtls_no_unaudited_replay_window_and_hvr_cookie" {
+    assert dtls_contract_id() == "@ferro/net-p2p-dtls@1"
+    // Reject Unaudited everywhere, including wasm32
+    assert match dtls_select_crypto_provider(dtls_provider_unaudited(), false) { .Err(_) => true, .Ok(_) => false }
+    assert match dtls_select_crypto_provider(dtls_provider_unaudited(), true) { .Err(_) => true, .Ok(_) => false }
+    assert match dtls_select_crypto_provider(dtls_provider_awslc(), true) { .Err(_) => true, .Ok(_) => false }
+    assert match dtls_select_crypto_provider(dtls_provider_awslc(), false) { .Ok(v) => v == 1u8, .Err(_) => false }
+    assert dtls_is_allowed_cipher(dtls_cipher_aes_128_gcm()) && !dtls_is_allowed_cipher(0x002fu16)
+    // DTLS 1.2 13-byte record roundtrip & bounds
+    let rec_b: Bytes = match dtls_encode_record(23u8, 1u16, 42u64, std.bytes.from_str("hello-dtls").view_of()) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let rec: DtlsRecord = match dtls_decode_record(rec_b.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => DtlsRecord { content_type: 0u8, epoch: 0u16, seq48: 0u64, payload: Bytes.new() },
+    }
+    assert rec.content_type == 23u8 && rec.epoch == 1u16 && rec.seq48 == 42u64 && rec.payload.len() == 10u64
+    assert match dtls_encode_record(23u8, 0u16, 0x0001000000000000u64, Bytes.new().view_of()) { .Err(_) => true, .Ok(_) => false }
+    // 64-bit sliding anti-replay window boundaries
+    let w: DtlsReplayWindow = dtls_replay_new()
+    assert dtls_replay_check_and_mark(mut w, 100u64)
+    assert !dtls_replay_check_and_mark(mut w, 100u64)
+    assert dtls_replay_check_and_mark(mut w, 37u64)   // 100 - 37 = 63 (in window)
+    assert !dtls_replay_check_and_mark(mut w, 37u64)  // duplicate
+    assert !dtls_replay_check_and_mark(mut w, 36u64)  // 100 - 36 = 64 (outside window)
+    // HVR cookie stateless HMAC verify
+    let sec: [u8; 32] = [0x42u8; 32]
+    let addr: Bytes = std.bytes.from_str("93.184.216.34:4433")
+    let rnd: Bytes = std.bytes.from_str("client-hello-random-bytes")
+    let ck: [u8; 32] = dtls_hvr_cookie(sec, addr.view_of(), rnd.view_of())
+    assert dtls_verify_hvr_cookie(sec, addr.view_of(), rnd.view_of(), ck)
+    let bad_ck: [u8; 32] = [0u8; 32]
+    assert !dtls_verify_hvr_cookie(sec, addr.view_of(), rnd.view_of(), bad_ck)
+}

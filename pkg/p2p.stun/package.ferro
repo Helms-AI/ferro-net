@@ -1,0 +1,11 @@
+/// `net.p2p.stun`: RFC 5389 STUN, RFC 8656 TURN & 3x anti-amplification budget
+/// (`@ferro/net-p2p-stun@1`).
+Package {
+    name: "net.p2p.stun"
+    src: "."
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "net.p2p.core" }
+    ]
+}

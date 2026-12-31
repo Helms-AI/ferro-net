@@ -1,0 +1,225 @@
+// Ferro Net P2P STUN/TURN — RFC 5389/8656 wire codecs & strict 3x anti-amplification budget.
+namespace net.p2p.stun;
+
+pub fn stun_contract_id() -> str { "@ferro/net-p2p-stun@1" }
+pub fn stun_magic_cookie() -> u32 { 0x2112a442u32 }
+pub fn stun_fingerprint_xor() -> u32 { 0x5354554eu32 }
+pub fn stun_msg_binding_req() -> u16 { 0x0001u16 }
+pub fn stun_msg_allocate_req() -> u16 { 0x0003u16 }
+
+pub struct StunHeader {
+    pub msg_type: u16,
+    pub length: u16,
+    pub tx_id: [u8; 12],
+}
+
+pub struct StunTurnBudget {
+    pub peer_verified: bool,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+priv fn stun_push_u16_be(mut b: Bytes, v: u16) {
+    b.push_byte(((v.to_u32() >> 8u32) & 255u32).to_u8())
+    b.push_byte((v.to_u32() & 255u32).to_u8())
+}
+
+priv fn stun_push_u32_be(mut b: Bytes, v: u32) {
+    b.push_byte(((v >> 24u32) & 255u32).to_u8())
+    b.push_byte(((v >> 16u32) & 255u32).to_u8())
+    b.push_byte(((v >> 8u32) & 255u32).to_u8())
+    b.push_byte((v & 255u32).to_u8())
+}
+
+priv fn stun_read_u16_be(data: [u8], off: u64) -> u16 {
+    ((data[off].to_u32() << 8u32) | data[off + 1u64].to_u32()).to_u16()
+}
+
+priv fn stun_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+pub fn stun_crc32_ieee(data: [u8]) -> u32 {
+    let crc: u64 = 0xffffffffu64
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u64()
+        let b: u64 = 0u64
+        while b < 8u64 {
+            let m: u64 = 0u64 - (crc & 1u64)
+            crc = (crc >> 1u64) ^ (0xedb88320u64 & m)
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    ((crc ^ 0xffffffffu64) & 0xffffffffu64).to_u32()
+}
+
+pub fn stun_encode_header(hdr: StunHeader) -> Result<Bytes, str> {
+    if (hdr.msg_type & 0xc000u16) != 0u16 {
+        return Result<Bytes, str>.Err("stun: top two bits of msg_type must be 0")
+    }
+    if (hdr.length & 3u16) != 0u16 {
+        return Result<Bytes, str>.Err("stun: body length must be 4-byte aligned")
+    }
+    let out: Bytes = Bytes.with_capacity(20u64)
+    stun_push_u16_be(mut out, hdr.msg_type)
+    stun_push_u16_be(mut out, hdr.length)
+    stun_push_u32_be(mut out, stun_magic_cookie())
+    let i: u64 = 0u64
+    while i < 12u64 { out.push_byte(hdr.tx_id[i]); i = i + 1u64 }
+    Result<Bytes, str>.Ok(out)
+}
+
+pub fn stun_decode_header(pkt: [u8]) -> Result<StunHeader, str> {
+    if pkt.len() < 20u64 { return Result<StunHeader, str>.Err("stun: packet shorter than 20 bytes") }
+    let mt: u16 = stun_read_u16_be(pkt, 0u64)
+    if (mt & 0xc000u16) != 0u16 { return Result<StunHeader, str>.Err("stun: invalid leading bits") }
+    let mlen: u16 = stun_read_u16_be(pkt, 2u64)
+    if (mlen & 3u16) != 0u16 || 20u64 + mlen.to_u64() != pkt.len() {
+        return Result<StunHeader, str>.Err("stun: misaligned or truncated body")
+    }
+    if stun_read_u32_be(pkt, 4u64) != stun_magic_cookie() {
+        return Result<StunHeader, str>.Err("stun: magic cookie mismatch")
+    }
+    let tx: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 { tx[i] = pkt[8u64 + i]; i = i + 1u64 }
+    Result<StunHeader, str>.Ok(StunHeader { msg_type: mt, length: mlen, tx_id: tx })
+}
+
+pub fn stun_xor_mapped_ipv4(ip: PcoreIpv4, port: u16) -> Bytes {
+    let out: Bytes = Bytes.with_capacity(8u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    let xport: u16 = port ^ 0x2112u16
+    stun_push_u16_be(mut out, xport)
+    out.push_byte(ip.a ^ 0x21u8)
+    out.push_byte(ip.b ^ 0x12u8)
+    out.push_byte(ip.c ^ 0xa4u8)
+    out.push_byte(ip.d ^ 0x42u8)
+    out
+}
+
+pub fn stun_decode_xor_mapped_ipv4(attr: [u8]) -> Result<(PcoreIpv4, u16), str> {
+    if attr.len() != 8u64 || attr[0] != 0u8 || attr[1] != 1u8 {
+        return Result<(PcoreIpv4, u16), str>.Err("stun: malformed IPv4 XOR-MAPPED-ADDRESS")
+    }
+    let port: u16 = stun_read_u16_be(attr, 2u64) ^ 0x2112u16
+    let ip: PcoreIpv4 = PcoreIpv4 {
+        a: attr[4] ^ 0x21u8,
+        b: attr[5] ^ 0x12u8,
+        c: attr[6] ^ 0xa4u8,
+        d: attr[7] ^ 0x42u8,
+    }
+    Result<(PcoreIpv4, u16), str>.Ok((ip, port))
+}
+
+pub fn stun_xor_mapped_ipv6(addr16: [u8; 16], port: u16, tx_id: [u8; 12]) -> Bytes {
+    let out: Bytes = Bytes.with_capacity(20u64)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    stun_push_u16_be(mut out, port ^ 0x2112u16)
+    out.push_byte(addr16[0] ^ 0x21u8)
+    out.push_byte(addr16[1] ^ 0x12u8)
+    out.push_byte(addr16[2] ^ 0xa4u8)
+    out.push_byte(addr16[3] ^ 0x42u8)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out.push_byte(addr16[4u64 + i] ^ tx_id[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn stun_message_integrity_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    pcore_hmac_sha256(key, msg)
+}
+
+pub fn stun_fingerprint(msg_without_fp: [u8]) -> u32 {
+    stun_crc32_ieee(msg_without_fp) ^ stun_fingerprint_xor()
+}
+
+pub fn stun_encode_channel_data(channel: u16, payload: [u8]) -> Result<Bytes, str> {
+    if channel < 0x4000u16 || channel > 0x4fffu16 {
+        return Result<Bytes, str>.Err("turn: channel number out of RFC 8656 range (0x4000..=0x4fff)")
+    }
+    if payload.len() > 65532u64 {
+        return Result<Bytes, str>.Err("turn: channel payload too large")
+    }
+    let out: Bytes = Bytes.with_capacity(4u64 + payload.len())
+    stun_push_u16_be(mut out, channel)
+    stun_push_u16_be(mut out, payload.len().to_u16())
+    let i: u64 = 0u64
+    while i < payload.len() { out.push_byte(payload[i]); i = i + 1u64 }
+    Result<Bytes, str>.Ok(out)
+}
+
+pub fn stun_turn_budget_new() -> StunTurnBudget {
+    StunTurnBudget { peer_verified: false, bytes_in: 0u64, bytes_out: 0u64 }
+}
+
+pub fn stun_turn_on_recv(mut b: StunTurnBudget, nbytes: u64) {
+    let max_u: u64 = 0xffffffffffffffffu64
+    if nbytes > max_u - b.bytes_in { b.bytes_in = max_u } else { b.bytes_in = b.bytes_in + nbytes }
+}
+
+// Strict 3x anti-amplification cap for unverified peers (overflow-safe).
+pub fn stun_turn_try_send(mut b: StunTurnBudget, nbytes: u64) -> Result<bool, str> {
+    if b.peer_verified {
+        return Result<bool, str>.Ok(true)
+    }
+    let max_u: u64 = 0xffffffffffffffffu64
+    let limit: u64 = if b.bytes_in > max_u / 3u64 { max_u } else { b.bytes_in * 3u64 }
+    if b.bytes_out > limit || nbytes > limit - b.bytes_out {
+        return Result<bool, str>.Err("turn: 3x anti-amplification limit exceeded")
+    }
+    b.bytes_out = b.bytes_out + nbytes
+    Result<bool, str>.Ok(true)
+}
+
+test "p2p_stun_turn_codec_and_3x_anti_amplification" {
+    assert stun_contract_id() == "@ferro/net-p2p-stun@1"
+    let tx: [u8; 12] = [0u8; 12]
+    let ti: u64 = 0u64
+    while ti < 12u64 { tx[ti] = (ti + 1u64).to_u8(); ti = ti + 1u64 }
+    let pkt: Bytes = match stun_encode_header(StunHeader { msg_type: stun_msg_binding_req(), length: 0u16, tx_id: tx }) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let dec: StunHeader = match stun_decode_header(pkt.view_of()) {
+        .Ok(h) => h,
+        .Err(_) => StunHeader { msg_type: 99u16, length: 99u16, tx_id: [0u8; 12] },
+    }
+    assert dec.msg_type == stun_msg_binding_req() && dec.tx_id[11] == 12u8
+    let xm: Bytes = stun_xor_mapped_ipv4(PcoreIpv4 { a: 93u8, b: 184u8, c: 216u8, d: 34u8 }, 54321u16)
+    assert xm.len() == 8u64 && xm.byte(4u64) == (93u8 ^ 0x21u8)
+    let (dip, dport): (PcoreIpv4, u16) = match stun_decode_xor_mapped_ipv4(xm.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => (PcoreIpv4 { a: 0u8, b: 0u8, c: 0u8, d: 0u8 }, 0u16),
+    }
+    assert dip.a == 93u8 && dip.d == 34u8 && dport == 54321u16
+    let v6: [u8; 16] = [0u8; 16]
+    v6[0] = 0x20u8; v6[1] = 0x01u8; v6[15] = 0x55u8
+    let xm6: Bytes = stun_xor_mapped_ipv6(v6, 4433u16, tx)
+    assert xm6.len() == 20u64 && xm6.byte(1u64) == 2u8 && xm6.byte(4u64) == (0x20u8 ^ 0x21u8) && xm6.byte(19u64) == (0x55u8 ^ 12u8)
+    let mi: [u8; 32] = stun_message_integrity_sha256(std.bytes.from_str("Jefe").view_of(), std.bytes.from_str("what do ya want for nothing?").view_of())
+    assert pcore_arr32_hex(mi) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert stun_crc32_ieee(std.bytes.from_str("123456789").view_of()) == 0xcbf43926u32
+    assert stun_fingerprint(pkt.view_of()) == (stun_crc32_ieee(pkt.view_of()) ^ 0x5354554eu32)
+    // TURN channel validation & 3x anti-amplification cap
+    assert match stun_encode_channel_data(0x3fffu16, std.bytes.from_str("hi").view_of()) { .Err(_) => true, .Ok(_) => false }
+    assert match stun_encode_channel_data(0x5000u16, std.bytes.from_str("hi").view_of()) { .Err(_) => true, .Ok(_) => false }
+    let cd: Bytes = match stun_encode_channel_data(0x4000u16, std.bytes.from_str("hi").view_of()) { .Ok(b) => b, .Err(_) => Bytes.new() }
+    assert cd.len() == 6u64
+    let bud: StunTurnBudget = stun_turn_budget_new()
+    stun_turn_on_recv(mut bud, 100u64)
+    assert match stun_turn_try_send(mut bud, 300u64) { .Ok(v) => v, .Err(_) => false }
+    assert match stun_turn_try_send(mut bud, 1u64) { .Err(_) => true, .Ok(_) => false }
+    bud.peer_verified = true
+    assert match stun_turn_try_send(mut bud, 1000u64) { .Ok(v) => v, .Err(_) => false }
+}
