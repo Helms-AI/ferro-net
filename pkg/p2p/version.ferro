@@ -1,12 +1,12 @@
 // Ferro Net — Canonical Version & Contract IDs.
 namespace net.p2p;
 
-pub fn ferro_net_version() -> str { "0.1.0" }
+pub fn ferro_net_version() -> str { "0.2.0" }
 pub fn ferro_net_name() -> str { "ferro-net" }
 pub fn net_p2p_contract_id() -> str { "@ferro/net-p2p@1" }
 
 test "version_and_contract_ids" {
-    assert ferro_net_version() == "0.1.0"
+    assert ferro_net_version() == "0.2.0"
     assert ferro_net_name() == "ferro-net"
     assert net_p2p_contract_id() == "@ferro/net-p2p@1"
 }
