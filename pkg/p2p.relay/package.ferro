@@ -1,0 +1,11 @@
+/// `net.p2p.relay`: rendezvous signaling room, forward-secret envelope & quotas
+/// (`@ferro/net-p2p-relay@1`).
+Package {
+    name: "net.p2p.relay"
+    src: "."
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "net.p2p.core" }
+    ]
+}

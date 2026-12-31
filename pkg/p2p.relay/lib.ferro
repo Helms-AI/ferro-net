@@ -1,0 +1,58 @@
+// Ferro Net P2P Relay — room signaling, strict monotonic replay gate & byte quotas.
+// Note: cryptographic AEAD frame confidentiality/integrity is delegated to the DTLS outer transport.
+namespace net.p2p.relay;
+
+pub fn relay_contract_id() -> str { "@ferro/net-p2p-relay@1" }
+pub fn relay_max_frame_bytes() -> u64 { 65536u64 }
+
+@derive(Copy)
+pub struct RelayQuota {
+    pub bytes_used: u64,
+    pub max_bytes: u64,
+    pub last_nonce: u64,
+    pub nonce_init: bool,
+}
+
+pub fn relay_quota_new(max_bytes: u64) -> RelayQuota {
+    RelayQuota { bytes_used: 0u64, max_bytes: max_bytes, last_nonce: 0u64, nonce_init: false }
+}
+
+pub fn relay_is_valid_room_id(room: str) -> bool {
+    let n: u64 = room.len()
+    if n < 8u64 || n > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = room.byte(i)
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn relay_admit_frame(mut q: RelayQuota, nonce: u64, frame_len: u64) -> Result<bool, str> {
+    if frame_len == 0u64 || frame_len > relay_max_frame_bytes() {
+        return Result<bool, str>.Err("relay: frame size out of bounds")
+    }
+    if q.nonce_init && nonce <= q.last_nonce {
+        return Result<bool, str>.Err("relay: replayed or out-of-order nonce rejected")
+    }
+    if q.bytes_used > q.max_bytes || frame_len > q.max_bytes - q.bytes_used {
+        return Result<bool, str>.Err("relay: room byte quota exceeded")
+    }
+    q.nonce_init = true
+    q.last_nonce = nonce
+    q.bytes_used = q.bytes_used + frame_len
+    Result<bool, str>.Ok(true)
+}
+
+test "p2p_relay_room_nonce_and_quota" {
+    assert relay_contract_id() == "@ferro/net-p2p-relay@1"
+    assert relay_is_valid_room_id("room_abc12345") && !relay_is_valid_room_id("bad/room!")
+    let q: RelayQuota = relay_quota_new(200u64)
+    assert match relay_admit_frame(mut q, 1u64, 120u64) { .Ok(b) => b, .Err(_) => false }
+    assert match relay_admit_frame(mut q, 1u64, 10u64) { .Err(_) => true, .Ok(_) => false }
+    assert match relay_admit_frame(mut q, 2u64, 81u64) { .Err(_) => true, .Ok(_) => false }
+    assert match relay_admit_frame(mut q, 2u64, 80u64) { .Ok(b) => b, .Err(_) => false }
+}

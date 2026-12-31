@@ -1,0 +1,9 @@
+/// `net.p2p.core`: RFC 7983 demux, SSRF IPv4/IPv6 guards & generation-stamped IDs
+/// (`@ferro/net-p2p-core@1`).
+Package {
+    name: "net.p2p.core"
+    src: "."
+    version: "0.1.0"
+    caps: []
+    deps: []
+}
