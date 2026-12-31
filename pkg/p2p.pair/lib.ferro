@@ -1,0 +1,65 @@
+// Ferro Net P2P Pair — Argon2id param check & single-guess claim-before-answer SPAKE2 guard.
+namespace net.p2p.pair;
+
+pub fn pair_contract_id() -> str { "@ferro/net-p2p-pair@1" }
+
+pub struct PairSession {
+    priv claimed: bool,
+    priv paired: bool,
+    priv expected_mac: [u8; 32],
+}
+
+pub fn pair_is_claimed(s: PairSession) -> bool { s.claimed }
+pub fn pair_is_paired(s: PairSession) -> bool { s.paired }
+
+pub fn pair_validate_argon2id(mem_kib: u32, time_cost: u32, lanes: u32) -> bool {
+    if lanes == 0u32 || lanes > 8u32 { return false }
+    if time_cost < 2u32 || time_cost > 32u32 { return false }
+    let min_mem: u64 = 19456u64 // OWASP 19 MiB floor for pairing secrets
+    mem_kib.to_u64() >= min_mem && mem_kib <= 524288u32 // 512 MiB DoS cap
+}
+
+pub fn pair_session_new(shared_key: [u8; 32], transcript: [u8]) -> PairSession {
+    let kb: Bytes = Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 { kb.push_byte(shared_key[i]); i = i + 1u64 }
+    let mac: [u8; 32] = pcore_hmac_sha256(kb.view_of(), transcript)
+    PairSession { claimed: false, paired: false, expected_mac: mac }
+}
+
+// Single-guess claim-before-answer: locks session immediately before checking candidate MAC.
+pub fn pair_claim_and_verify(mut s: PairSession, candidate_mac: [u8; 32]) -> Result<bool, str> {
+    if s.claimed {
+        return Result<bool, str>.Err("pair: single-guess limit exhausted; create a new pairing session")
+    }
+    s.claimed = true
+    if !pcore_ct_eq_32(s.expected_mac, candidate_mac) {
+        return Result<bool, str>.Err("pair: confirmation MAC mismatch (session locked)")
+    }
+    s.paired = true
+    Result<bool, str>.Ok(true)
+}
+
+test "p2p_pair_single_guess_lock_and_argon2_floor" {
+    assert pair_contract_id() == "@ferro/net-p2p-pair@1"
+    assert pair_validate_argon2id(19456u32, 2u32, 1u32)
+    assert !pair_validate_argon2id(19455u32, 2u32, 1u32)
+    assert !pair_validate_argon2id(65536u32, 1u32, 1u32)
+    assert !pair_validate_argon2id(65536u32, 3u32, 0u32)
+    assert !pair_validate_argon2id(4194304u32, 3u32, 4u32)
+    let sk: [u8; 32] = [0x11u8; 32]
+    let tr: Bytes = std.bytes.from_str("spake2-transcript-v1")
+    let kb: Bytes = Bytes.with_capacity(32u64)
+    let ki: u64 = 0u64
+    while ki < 32u64 { kb.push_byte(sk[ki]); ki = ki + 1u64 }
+    let good_mac: [u8; 32] = pcore_hmac_sha256(kb.view_of(), tr.view_of())
+    let s1: PairSession = pair_session_new(sk, tr.view_of())
+    let wrong: [u8; 32] = [0x22u8; 32]
+    assert match pair_claim_and_verify(mut s1, wrong) { .Err(_) => true, .Ok(_) => false }
+    // Even passing the RIGHT MAC after a failed guess MUST be rejected!
+    assert match pair_claim_and_verify(mut s1, good_mac) { .Err(_) => true, .Ok(_) => false }
+    assert pair_is_claimed(s1) && !pair_is_paired(s1)
+    let s2: PairSession = pair_session_new(sk, tr.view_of())
+    assert match pair_claim_and_verify(mut s2, good_mac) { .Ok(b) => b, .Err(_) => false }
+    assert pair_is_paired(s2)
+}

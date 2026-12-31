@@ -1,0 +1,263 @@
+// Ferro Net P2P ICE — RFC 8445 candidate/pair priority, tie-breaker & safe SDP formatting.
+namespace net.p2p.ice;
+
+pub fn ice_contract_id() -> str { "@ferro/net-p2p-ice@1" }
+
+pub enum IceCandKind {
+    Host,
+    Srflx,
+    Prflx,
+    Relay,
+}
+
+@derive(Copy)
+pub struct IceCandidate {
+    pub foundation: u32,
+    pub component: u8,
+    pub kind: u8, // 0=host(126), 1=srflx(100), 2=prflx(110), 3=relay(0)
+    pub local_pref: u16,
+    pub ip: PcoreIpv4,
+    pub port: u16,
+}
+
+pub fn ice_type_pref(kind: u8) -> u32 {
+    if kind == 0u8 { return 126u32 }
+    if kind == 2u8 { return 110u32 }
+    if kind == 1u8 { return 100u32 }
+    0u32
+}
+
+pub fn ice_candidate_priority(kind: u8, local_pref: u16, component: u8) -> u32 {
+    if component == 0u8 || kind > 3u8 { return 0u32 }
+    let tp: u32 = ice_type_pref(kind)
+    let c_val: u32 = 256u32 - component.to_u32()
+    (tp << 24u32) + (local_pref.to_u32() << 8u32) + c_val
+}
+
+// RFC 8445 Section 6.1.2.3: 2^32 * MIN(G, D) + 2 * MAX(G, D) + (G > D ? 1 : 0).
+pub fn ice_pair_priority(controlling: u32, controlled: u32) -> u64 {
+    let mn: u64 = if controlling < controlled { controlling.to_u64() } else { controlled.to_u64() }
+    let mx: u64 = if controlling > controlled { controlling.to_u64() } else { controlled.to_u64() }
+    let tie: u64 = if controlling > controlled { 1u64 } else { 0u64 }
+    (mn << 32u64) + (mx << 1u64) + tie
+}
+
+priv fn ice_has_crlf_or_ctl(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 0x20u8 || c == 0x7fu8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ice_is_ice_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 43u8 || c == 47u8
+}
+
+priv fn ice_is_hex_upper(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8)
+}
+
+priv fn ice_is_valid_sha256_fp(fp: str) -> bool {
+    // RFC 8122 SHA-256 fingerprint: 32 hex pairs separated by ':' = 95 chars
+    if fp.len() != 95u64 { return false }
+    let i: u64 = 0u64
+    while i < 95u64 {
+        let rem: u64 = i % 3u64
+        if rem == 2u64 {
+            if fp.byte(i) != 58u8 { return false }
+        } else if !ice_is_hex_upper(fp.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ice_u64_str(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let ds: Vec<u8> = Vec.new()
+    let x: u64 = v
+    while x > 0u64 { ds.push((48u64 + (x % 10u64)).to_u8()); x = x / 10u64 }
+    let out: str = ""
+    let i: u64 = ds.len()
+    while i > 0u64 { i = i - 1u64; out.push_byte(ds[i]) }
+    out
+}
+
+pub fn ice_format_sdp_credentials(ufrag: str, pwd: str, fingerprint_sha256: str) -> Result<str, str> {
+    if ufrag.len() < 4u64 || ufrag.len() > 256u64 {
+        return Result<str, str>.Err("ice: invalid ice-ufrag length")
+    }
+    let ui: u64 = 0u64
+    while ui < ufrag.len() {
+        if !ice_is_ice_char(ufrag.byte(ui)) { return Result<str, str>.Err("ice: invalid char in ice-ufrag") }
+        ui = ui + 1u64
+    }
+    if pwd.len() < 22u64 || pwd.len() > 256u64 {
+        return Result<str, str>.Err("ice: invalid ice-pwd length (min 22 chars)")
+    }
+    let pi: u64 = 0u64
+    while pi < pwd.len() {
+        if !ice_is_ice_char(pwd.byte(pi)) { return Result<str, str>.Err("ice: invalid char in ice-pwd") }
+        pi = pi + 1u64
+    }
+    if !ice_is_valid_sha256_fp(fingerprint_sha256) {
+        return Result<str, str>.Err("ice: invalid RFC 8122 SHA-256 fingerprint")
+    }
+    Result<str, str>.Ok("a=ice-ufrag:${ufrag}\r\na=ice-pwd:${pwd}\r\na=fingerprint:sha-256 ${fingerprint_sha256}\r\n")
+}
+
+pub fn ice_validate_and_format_candidate(c: IceCandidate, block_ssrf: bool) -> Result<str, str> {
+    if c.kind > 3u8 { return Result<str, str>.Err("ice: invalid candidate kind") }
+    if c.component == 0u8 || c.component > 2u8 {
+        return Result<str, str>.Err("ice: invalid component id")
+    }
+    if c.port == 0u16 { return Result<str, str>.Err("ice: port must be >= 1") }
+    if block_ssrf && pcore_is_blocked_ssrf_ipv4(c.ip) {
+        return Result<str, str>.Err("ice: candidate IP blocked by SSRF policy")
+    }
+    let prio: u32 = ice_candidate_priority(c.kind, c.local_pref, c.component)
+    let typ: str = if c.kind == 0u8 { "host" } else if c.kind == 1u8 { "srflx" } else if c.kind == 2u8 { "prflx" } else { "relay" }
+    let fs: str = ice_u64_str(c.foundation.to_u64())
+    let cs: str = ice_u64_str(c.component.to_u64())
+    let ps: str = ice_u64_str(prio.to_u64())
+    let ip_s: str = "${ice_u64_str(c.ip.a.to_u64())}.${ice_u64_str(c.ip.b.to_u64())}.${ice_u64_str(c.ip.c.to_u64())}.${ice_u64_str(c.ip.d.to_u64())}"
+    let prt: str = ice_u64_str(c.port.to_u64())
+    Result<str, str>.Ok("a=candidate:${fs} ${cs} udp ${ps} ${ip_s} ${prt} typ ${typ}\r\n")
+}
+
+priv fn ice_slice(s: str, a: u64, b: u64) -> str {
+    let out: str = ""
+    let i: u64 = a
+    while i < b { out.push_byte(s.byte(i)); i = i + 1u64 }
+    out
+}
+
+priv fn ice_parse_u64_strict(s: str, max_val: u64) -> Result<u64, str> {
+    if s.len() == 0u64 { return Result<u64, str>.Err("ice: empty integer") }
+    if s.len() > 1u64 && s.byte(0u64) == 48u8 {
+        return Result<u64, str>.Err("ice: leading zeros forbidden (prevents octal SSRF mismatch)")
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return Result<u64, str>.Err("ice: non-digit integer") }
+        let d: u64 = (c - 48u8).to_u64()
+        if d > max_val || v > (max_val - d) / 10u64 {
+            return Result<u64, str>.Err("ice: integer overflow")
+        }
+        v = v * 10u64 + d
+        i = i + 1u64
+    }
+    Result<u64, str>.Ok(v)
+}
+
+priv fn ice_parse_ipv4(s: str) -> Result<PcoreIpv4, str> {
+    let octs: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == 46u8 {
+            let tok: str = ice_slice(s, start, i)
+            let v: u64 = match ice_parse_u64_strict(tok, 255u64) {
+                .Ok(x) => x,
+                .Err(e) => return Result<PcoreIpv4, str>.Err(e),
+            }
+            octs.push(v.to_u8())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if octs.len() != 4u64 { return Result<PcoreIpv4, str>.Err("ice: IPv4 must have 4 octets") }
+    Result<PcoreIpv4, str>.Ok(PcoreIpv4 { a: octs[0], b: octs[1], c: octs[2], d: octs[3] })
+}
+
+pub fn ice_parse_sdp_candidate(line: str, block_ssrf: bool) -> Result<IceCandidate, str> {
+    if line.len() > 512u64 || ice_has_crlf_or_ctl(line) {
+        return Result<IceCandidate, str>.Err("ice: SDP candidate too long or has CTL/CRLF")
+    }
+    let pref: str = "a=candidate:"
+    if line.len() <= pref.len() { return Result<IceCandidate, str>.Err("ice: line too short") }
+    let pi: u64 = 0u64
+    while pi < pref.len() {
+        if line.byte(pi) != pref.byte(pi) { return Result<IceCandidate, str>.Err("ice: missing a=candidate: prefix") }
+        pi = pi + 1u64
+    }
+    let toks: Vec<str> = Vec.new()
+    let i: u64 = pref.len()
+    while i < line.len() {
+        while i < line.len() && line.byte(i) == 32u8 { i = i + 1u64 }
+        if i >= line.len() { break }
+        let s: u64 = i
+        while i < line.len() && line.byte(i) != 32u8 { i = i + 1u64 }
+        toks.push(ice_slice(line, s, i))
+    }
+    if toks.len() < 8u64 || !(toks[6] == "typ") {
+        return Result<IceCandidate, str>.Err("ice: malformed SDP candidate fields")
+    }
+    if !(toks[2] == "udp") && !(toks[2] == "UDP") {
+        return Result<IceCandidate, str>.Err("ice: only UDP candidates supported")
+    }
+    let fnd: u64 = match ice_parse_u64_strict(toks[0], 0xffffffffu64) { .Ok(v) => v, .Err(e) => return Result<IceCandidate, str>.Err(e) }
+    let cmp: u64 = match ice_parse_u64_strict(toks[1], 2u64) { .Ok(v) => v, .Err(e) => return Result<IceCandidate, str>.Err(e) }
+    if cmp == 0u64 { return Result<IceCandidate, str>.Err("ice: component must be 1 or 2") }
+    let prio: u64 = match ice_parse_u64_strict(toks[3], 0xffffffffu64) { .Ok(v) => v, .Err(e) => return Result<IceCandidate, str>.Err(e) }
+    let ip: PcoreIpv4 = match ice_parse_ipv4(toks[4]) { .Ok(v) => v, .Err(e) => return Result<IceCandidate, str>.Err(e) }
+    let port: u64 = match ice_parse_u64_strict(toks[5], 65535u64) { .Ok(v) => v, .Err(e) => return Result<IceCandidate, str>.Err(e) }
+    if port == 0u64 { return Result<IceCandidate, str>.Err("ice: port must be >= 1") }
+    let kind: u8 = if toks[7] == "host" { 0u8 } else if toks[7] == "srflx" { 1u8 } else if toks[7] == "prflx" { 2u8 } else if toks[7] == "relay" { 3u8 } else {
+        return Result<IceCandidate, str>.Err("ice: unknown candidate type")
+    }
+    if block_ssrf && pcore_is_blocked_ssrf_ipv4(ip) {
+        return Result<IceCandidate, str>.Err("ice: candidate IP blocked by SSRF policy")
+    }
+    let lpref: u16 = ((prio >> 8u64) & 0xffffu64).to_u16()
+    Result<IceCandidate, str>.Ok(IceCandidate {
+        foundation: fnd.to_u32(),
+        component: cmp.to_u8(),
+        kind: kind,
+        local_pref: lpref,
+        ip: ip,
+        port: port.to_u16(),
+    })
+}
+
+test "p2p_ice_priority_sdp_and_ssrf_guard" {
+    assert ice_contract_id() == "@ferro/net-p2p-ice@1"
+    let p_host: u32 = ice_candidate_priority(0u8, 65535u16, 1u8)
+    let p_srflx: u32 = ice_candidate_priority(1u8, 65535u16, 1u8)
+    let p_relay: u32 = ice_candidate_priority(3u8, 65535u16, 1u8)
+    assert p_host > p_srflx && p_srflx > p_relay
+    // RFC 8445: (srflx, srflx) MUST outrank (host, relay) because MIN is in the upper 32 bits!
+    let pp_direct: u64 = ice_pair_priority(p_srflx, p_srflx)
+    let pp_relayed: u64 = ice_pair_priority(p_host, p_relay)
+    assert pp_direct > pp_relayed
+    let pp1: u64 = ice_pair_priority(p_host, p_relay)
+    let pp2: u64 = ice_pair_priority(p_relay, p_host)
+    assert pp1 != pp2 && (pp1 & 1u64) == 1u64 && (pp2 & 1u64) == 0u64
+    let fp: str = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+    let sdp: str = match ice_format_sdp_credentials("abcd", "1234567890123456789012", fp) { .Ok(s) => s, .Err(_) => "" }
+    assert sdp.contains("a=ice-ufrag:abcd")
+    assert match ice_format_sdp_credentials("ab\r\ncd", "1234567890123456789012", fp) { .Err(_) => true, .Ok(_) => false }
+    assert match ice_format_sdp_credentials("ab cd", "1234567890123456789012", fp) { .Err(_) => true, .Ok(_) => false }
+    assert match ice_format_sdp_credentials("abcd", "1234567890123456789012", "AA:BB") { .Err(_) => true, .Ok(_) => false }
+    let c_pub: IceCandidate = IceCandidate { foundation: 1u32, component: 1u8, kind: 1u8, local_pref: 100u16, ip: PcoreIpv4 { a: 93u8, b: 184u8, c: 216u8, d: 34u8 }, port: 3478u16 }
+    let c_lo: IceCandidate = IceCandidate { foundation: 2u32, component: 1u8, kind: 0u8, local_pref: 100u16, ip: PcoreIpv4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 }, port: 3478u16 }
+    assert match ice_validate_and_format_candidate(c_pub, true) { .Ok(s) => s.contains("93.184.216.34"), .Err(_) => false }
+    assert match ice_validate_and_format_candidate(c_lo, true) { .Err(_) => true, .Ok(_) => false }
+    let parsed: IceCandidate = match ice_parse_sdp_candidate("a=candidate:1 1 udp 1686052607 93.184.216.34 3478 typ srflx", true) {
+        .Ok(c) => c,
+        .Err(_) => IceCandidate { foundation: 0u32, component: 0u8, kind: 9u8, local_pref: 0u16, ip: PcoreIpv4 { a: 0u8, b: 0u8, c: 0u8, d: 0u8 }, port: 0u16 },
+    }
+    assert parsed.foundation == 1u32 && parsed.kind == 1u8 && parsed.ip.a == 93u8 && parsed.port == 3478u16
+    // Reject component 3 (previously u64 underflow!), octal IPv4 0177.0.0.1, SSRF, and CRLF
+    assert match ice_parse_sdp_candidate("a=candidate:1 3 udp 100 93.184.216.34 3478 typ host", true) { .Err(_) => true, .Ok(_) => false }
+    assert match ice_parse_sdp_candidate("a=candidate:1 1 udp 100 0177.0.0.1 3478 typ host", true) { .Err(_) => true, .Ok(_) => false }
+    assert match ice_parse_sdp_candidate("a=candidate:1 1 udp 100 127.0.0.1 3478 typ host", true) { .Err(_) => true, .Ok(_) => false }
+    assert match ice_parse_sdp_candidate("a=candidate:1 1 udp 100 93.184.216.34 3478 typ host\r\nX:1", true) { .Err(_) => true, .Ok(_) => false }
+}

@@ -1,0 +1,201 @@
+// Ferro Net P2P SCTP — RFC 9260 header, Castagnoli CRC-32C, DCEP & 60 KiB chunker/reassembler.
+namespace net.p2p.sctp;
+
+pub fn sctp_contract_id() -> str { "@ferro/net-p2p-sctp@1" }
+pub fn sctp_max_chunk_bytes() -> u64 { 61440u64 } // 60 KiB
+pub fn sctp_max_msg_bytes() -> u64 { 16777216u64 } // 16 MiB cap
+
+pub struct SctpHeader {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub vtag: u32,
+    pub checksum: u32,
+}
+
+@overflow(wrap)
+pub fn sctp_crc32c(data: [u8]) -> u32 {
+    let crc: u64 = 0xffffffffu64
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u64()
+        let b: u64 = 0u64
+        while b < 8u64 {
+            let m: u64 = 0u64 - (crc & 1u64)
+            crc = (crc >> 1u64) ^ (0x82f63b78u64 & m)
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    ((crc ^ 0xffffffffu64) & 0xffffffffu64).to_u32()
+}
+
+// RFC 1982 serial number comparison: returns true if a > b modulo 2^32.
+@overflow(wrap)
+pub fn sctp_tsn_gt(a: u32, b: u32) -> bool {
+    let d: u32 = a - b
+    d != 0u32 && (d & 0x80000000u32) == 0u32
+}
+
+pub fn sctp_chunk_count(msg_len: u64) -> Result<u64, str> {
+    if msg_len > sctp_max_msg_bytes() {
+        return Result<u64, str>.Err("sctp: message exceeds 16 MiB cap")
+    }
+    if msg_len == 0u64 { return Result<u64, str>.Ok(1u64) }
+    let mx: u64 = sctp_max_chunk_bytes()
+    Result<u64, str>.Ok((msg_len + mx - 1u64) / mx)
+}
+
+pub fn sctp_encode_dcep_open(channel_type: u8, priority: u16, label: str) -> Result<Bytes, str> {
+    if label.len() > 256u64 { return Result<Bytes, str>.Err("sctp: DCEP label too long") }
+    let out: Bytes = Bytes.with_capacity(12u64 + label.len())
+    out.push_byte(3u8) // DATA_CHANNEL_OPEN
+    out.push_byte(channel_type)
+    out.push_byte(((priority.to_u32() >> 8u32) & 255u32).to_u8())
+    out.push_byte((priority.to_u32() & 255u32).to_u8())
+    let z: u64 = 0u64
+    while z < 4u64 { out.push_byte(0u8); z = z + 1u64 } // reliability = 0
+    out.push_byte(((label.len() >> 8u64) & 255u64).to_u8())
+    out.push_byte((label.len() & 255u64).to_u8())
+    out.push_byte(0u8); out.push_byte(0u8) // protocol len = 0
+    let lb: Bytes = std.bytes.from_str(label)
+    let i: u64 = 0u64
+    while i < lb.len() { out.push_byte(lb.byte(i)); i = i + 1u64 }
+    Result<Bytes, str>.Ok(out)
+}
+
+priv fn sctp_push_u16_be(mut b: Bytes, v: u16) {
+    b.push_byte(((v.to_u32() >> 8u32) & 255u32).to_u8())
+    b.push_byte((v.to_u32() & 255u32).to_u8())
+}
+
+priv fn sctp_push_u32_be(mut b: Bytes, v: u32) {
+    b.push_byte(((v >> 24u32) & 255u32).to_u8())
+    b.push_byte(((v >> 16u32) & 255u32).to_u8())
+    b.push_byte(((v >> 8u32) & 255u32).to_u8())
+    b.push_byte((v & 255u32).to_u8())
+}
+
+pub fn sctp_encode_packet(src_port: u16, dst_port: u16, vtag: u32, body: [u8]) -> Result<Bytes, str> {
+    if body.len() > sctp_max_msg_bytes() {
+        return Result<Bytes, str>.Err("sctp: packet body exceeds cap")
+    }
+    let tmp: Bytes = Bytes.with_capacity(12u64 + body.len())
+    sctp_push_u16_be(mut tmp, src_port)
+    sctp_push_u16_be(mut tmp, dst_port)
+    sctp_push_u32_be(mut tmp, vtag)
+    sctp_push_u32_be(mut tmp, 0u32) // zeroed for CRC-32C computation
+    let i: u64 = 0u64
+    while i < body.len() { tmp.push_byte(body[i]); i = i + 1u64 }
+    let crc: u32 = sctp_crc32c(tmp.view_of())
+    let out: Bytes = Bytes.with_capacity(tmp.len())
+    let k: u64 = 0u64
+    while k < 8u64 { out.push_byte(tmp.byte(k)); k = k + 1u64 }
+    // RFC 9260 stores CRC-32C in little-endian wire order at bytes 8..12
+    out.push_byte((crc & 255u32).to_u8())
+    out.push_byte(((crc >> 8u32) & 255u32).to_u8())
+    out.push_byte(((crc >> 16u32) & 255u32).to_u8())
+    out.push_byte(((crc >> 24u32) & 255u32).to_u8())
+    let j: u64 = 12u64
+    while j < tmp.len() { out.push_byte(tmp.byte(j)); j = j + 1u64 }
+    Result<Bytes, str>.Ok(out)
+}
+
+pub fn sctp_verify_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 12u64 || pkt.len() > sctp_max_msg_bytes() + 12u64 { return false }
+    let rec_crc: u32 = pkt[8].to_u32()
+        | (pkt[9].to_u32() << 8u32)
+        | (pkt[10].to_u32() << 16u32)
+        | (pkt[11].to_u32() << 24u32)
+    let tmp: Bytes = Bytes.with_capacity(pkt.len())
+    let i: u64 = 0u64
+    while i < pkt.len() {
+        if i >= 8u64 && i < 12u64 { tmp.push_byte(0u8) } else { tmp.push_byte(pkt[i]) }
+        i = i + 1u64
+    }
+    sctp_crc32c(tmp.view_of()) == rec_crc
+}
+
+pub fn sctp_chunk_split(msg: [u8]) -> Result<Vec<Bytes>, str> {
+    if msg.len() > sctp_max_msg_bytes() {
+        return Result<Vec<Bytes>, str>.Err("sctp: message exceeds 16 MiB cap")
+    }
+    let out: Vec<Bytes> = Vec.new()
+    if msg.len() == 0u64 {
+        out.push(Bytes.new())
+        return Result<Vec<Bytes>, str>.Ok(out)
+    }
+    let mx: u64 = sctp_max_chunk_bytes()
+    let off: u64 = 0u64
+    while off < msg.len() {
+        let rem: u64 = msg.len() - off
+        let clen: u64 = if rem < mx { rem } else { mx }
+        let chunk: Bytes = Bytes.with_capacity(clen)
+        let k: u64 = 0u64
+        while k < clen { chunk.push_byte(msg[off + k]); k = k + 1u64 }
+        out.push(chunk)
+        off = off + clen
+    }
+    Result<Vec<Bytes>, str>.Ok(out)
+}
+
+pub fn sctp_chunk_reassemble(chunks: Vec<Bytes>, max_bytes: u64) -> Result<Bytes, str> {
+    if max_bytes > sctp_max_msg_bytes() {
+        return Result<Bytes, str>.Err("sctp: max_bytes exceeds 16 MiB cap")
+    }
+    if chunks.len() > 1024u64 {
+        return Result<Bytes, str>.Err("sctp: too many chunks")
+    }
+    let out: Bytes = Bytes.new()
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let c: Bytes = chunks[ci]
+        if c.len() > sctp_max_chunk_bytes() {
+            return Result<Bytes, str>.Err("sctp: individual chunk exceeds 60 KiB")
+        }
+        if out.len() > max_bytes || c.len() > max_bytes - out.len() {
+            return Result<Bytes, str>.Err("sctp: reassembled message exceeds cap")
+        }
+        let i: u64 = 0u64
+        while i < c.len() { out.push_byte(c.byte(i)); i = i + 1u64 }
+        ci = ci + 1u64
+    }
+    Result<Bytes, str>.Ok(out)
+}
+
+pub fn sctp_encode_dcep_ack() -> Bytes {
+    let out: Bytes = Bytes.with_capacity(1u64)
+    out.push_byte(2u8) // DATA_CHANNEL_ACK
+    out
+}
+
+test "p2p_sctp_crc32c_tsn_wrap_dcep_and_chunker" {
+    assert sctp_contract_id() == "@ferro/net-p2p-sctp@1"
+    assert sctp_crc32c(std.bytes.from_str("123456789").view_of()) == 0xe3069283u32
+    assert sctp_tsn_gt(1u32, 0xffffffffu32) && !sctp_tsn_gt(0xffffffffu32, 1u32)
+    assert match sctp_chunk_count(61440u64) { .Ok(c) => c == 1u64, .Err(_) => false }
+    assert match sctp_chunk_count(61441u64) { .Ok(c) => c == 2u64, .Err(_) => false }
+    assert match sctp_chunk_count(16777217u64) { .Err(_) => true, .Ok(_) => false }
+    let dcep: Bytes = match sctp_encode_dcep_open(0u8, 128u16, "chat") { .Ok(b) => b, .Err(_) => Bytes.new() }
+    assert dcep.len() == 16u64 && dcep.byte(0u64) == 3u8
+    let ack: Bytes = sctp_encode_dcep_ack()
+    assert ack.len() == 1u64 && ack.byte(0u64) == 2u8
+    // SCTP packet encode/verify & tamper detection
+    let pkt: Bytes = match sctp_encode_packet(5000u16, 5000u16, 0x12345678u32, dcep.view_of()) { .Ok(b) => b, .Err(_) => Bytes.new() }
+    assert pkt.len() == 28u64 && sctp_verify_packet(pkt.view_of())
+    let bad_p: Bytes = Bytes.with_capacity(pkt.len())
+    let bi: u64 = 0u64
+    while bi < pkt.len() {
+        let b: u8 = if bi == 20u64 { pkt.byte(bi) ^ 1u8 } else { pkt.byte(bi) }
+        bad_p.push_byte(b); bi = bi + 1u64
+    }
+    assert !sctp_verify_packet(bad_p.view_of())
+    // Real 60 KiB split & reassemble roundtrip
+    let big: Bytes = Bytes.with_capacity(61445u64)
+    let mi: u64 = 0u64
+    while mi < 61445u64 { big.push_byte((mi & 255u64).to_u8()); mi = mi + 1u64 }
+    let chunks: Vec<Bytes> = match sctp_chunk_split(big.view_of()) { .Ok(cs) => cs, .Err(_) => Vec.new() }
+    assert chunks.len() == 2u64 && chunks[0].len() == 61440u64 && chunks[1].len() == 5u64
+    let re: Bytes = match sctp_chunk_reassemble(chunks, 65536u64) { .Ok(b) => b, .Err(_) => Bytes.new() }
+    assert re.len() == 61445u64 && re.byte(61444u64) == big.byte(61444u64)
+    assert match sctp_chunk_reassemble(chunks, 61444u64) { .Err(_) => true, .Ok(_) => false }
+}

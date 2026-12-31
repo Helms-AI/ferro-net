@@ -1,0 +1,70 @@
+// Ferro Net P2P Verify — deterministic NAT matrix simulator & BFS safety invariant check.
+namespace net.p2p.verify;
+
+pub fn pver_contract_id() -> str { "@ferro/net-p2p-verify@1" }
+
+// NAT kinds: 0=FullCone, 1=Restricted, 2=PortRestricted, 3=Symmetric (unknown >= 4 fails closed)
+pub fn pver_can_direct_punch(nat_a: u8, nat_b: u8) -> bool {
+    if nat_a >= 4u8 || nat_b >= 4u8 { return false }
+    if nat_a == 3u8 && nat_b == 3u8 { return false }
+    if (nat_a == 3u8 && nat_b == 2u8) || (nat_a == 2u8 && nat_b == 3u8) { return false }
+    true
+}
+
+pub fn pver_run_nat_matrix() -> (u64, u64) {
+    let direct: u64 = 0u64
+    let relay: u64 = 0u64
+    let a: u8 = 0u8
+    while a < 4u8 {
+        let b: u8 = 0u8
+        while b < 4u8 {
+            if pver_can_direct_punch(a, b) { direct = direct + 1u64 } else { relay = relay + 1u64 }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    (direct, relay)
+}
+
+pub fn pver_check_all_safety_invariants() -> bool {
+    // 1. Unaudited crypto rejected everywhere
+    let u_ok: bool = match dtls_select_crypto_provider(dtls_provider_unaudited(), false) { .Err(_) => true, .Ok(_) => false }
+    let uw_ok: bool = match dtls_select_crypto_provider(dtls_provider_unaudited(), true) { .Err(_) => true, .Ok(_) => false }
+    // 2. Monotonic carrier generation across relay -> direct -> relay transitions
+    let s: ConnLinkState = match conn_new(dtls_provider_awslc(), false) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let g1: u64 = match conn_attach_relay(mut s) { .Ok(v) => v, .Err(_) => return false }
+    let g2: u64 = match conn_upgrade_direct(mut s, true, true) { .Ok(v) => v, .Err(_) => return false }
+    let g3: u64 = match conn_fallback_relay(mut s) { .Ok(v) => v, .Err(_) => return false }
+    let gen_ok: bool = g1 < g2 && g2 < g3
+    // 3. Replay window strictly rejects dup across 200 sequence steps
+    let w: DtlsReplayWindow = dtls_replay_new()
+    let rep_ok: bool = true
+    let seq: u64 = 0u64
+    while seq < 200u64 {
+        if !dtls_replay_check_and_mark(mut w, seq) { rep_ok = false }
+        if dtls_replay_check_and_mark(mut w, seq) { rep_ok = false }
+        seq = seq + 1u64
+    }
+    // 4. Pairing single-guess holds across brute-force retry even with the valid HMAC
+    let sk: [u8; 32] = [0x99u8; 32]
+    let kb: Bytes = Bytes.with_capacity(32u64)
+    let ki: u64 = 0u64
+    while ki < 32u64 { kb.push_byte(sk[ki]); ki = ki + 1u64 }
+    let tr: Bytes = std.bytes.from_str("bfs-check")
+    let good_mac: [u8; 32] = pcore_hmac_sha256(kb.view_of(), tr.view_of())
+    let ps: PairSession = pair_session_new(sk, tr.view_of())
+    let _fail: bool = match pair_claim_and_verify(mut ps, [0u8; 32]) { .Err(_) => true, .Ok(_) => false }
+    let lock_ok: bool = match pair_claim_and_verify(mut ps, good_mac) { .Err(_) => true, .Ok(_) => false }
+    u_ok && uw_ok && gen_ok && rep_ok && lock_ok
+}
+
+test "p2p_verify_nat_matrix_and_safety_invariants" {
+    assert pver_contract_id() == "@ferro/net-p2p-verify@1"
+    let (direct, relay): (u64, u64) = pver_run_nat_matrix()
+    assert direct == 13u64 && relay == 3u64
+    assert !pver_can_direct_punch(4u8, 0u8) && !pver_can_direct_punch(0u8, 9u8)
+    assert pver_check_all_safety_invariants()
+}

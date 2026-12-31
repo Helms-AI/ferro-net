@@ -1,0 +1,12 @@
+/// `net.p2p.ice`: RFC 8445 dual-stack ICE priorities, nomination & safe SDP codec
+/// (`@ferro/net-p2p-ice@1`).
+Package {
+    name: "net.p2p.ice"
+    src: "."
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "net.p2p.core" },
+        Dep { name: "net.p2p.stun" }
+    ]
+}

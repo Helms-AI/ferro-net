@@ -1,0 +1,75 @@
+// Ferro Net P2P Conn — LinkCarrier relay-first transport & monotonic direct upgrade.
+namespace net.p2p.conn;
+
+pub fn conn_contract_id() -> str { "@ferro/net-p2p-conn@1" }
+
+pub enum ConnCarrierKind {
+    Disconnected,
+    Relay,
+    DirectIce,
+}
+
+@derive(Copy)
+pub struct ConnLinkState {
+    pub carrier: u8, // 0=Disconnected, 1=Relay, 2=DirectIce
+    pub gen: u64,
+    pub dtls_ready: bool,
+    pub provider_id: u8,
+}
+
+pub fn conn_new(provider_id: u8, is_wasm32: bool) -> Result<ConnLinkState, str> {
+    let prov: u8 = match dtls_select_crypto_provider(provider_id, is_wasm32) {
+        .Ok(p) => p,
+        .Err(e) => return Result<ConnLinkState, str>.Err(e),
+    }
+    Result<ConnLinkState, str>.Ok(ConnLinkState { carrier: 0u8, gen: 0u64, dtls_ready: false, provider_id: prov })
+}
+
+pub fn conn_attach_relay(mut s: ConnLinkState) -> Result<u64, str> {
+    if s.provider_id != dtls_provider_awslc() {
+        return Result<u64, str>.Err("conn: unaudited crypto provider rejected")
+    }
+    s.carrier = 1u8
+    s.dtls_ready = false
+    s.gen = s.gen + 1u64
+    Result<u64, str>.Ok(s.gen)
+}
+
+pub fn conn_upgrade_direct(mut s: ConnLinkState, ice_pair_ok: bool, dtls_verified: bool) -> Result<u64, str> {
+    if !ice_pair_ok || !dtls_verified {
+        return Result<u64, str>.Err("conn: direct upgrade requires verified ICE and DTLS")
+    }
+    if s.provider_id != dtls_provider_awslc() {
+        return Result<u64, str>.Err("conn: unaudited crypto provider rejected")
+    }
+    s.carrier = 2u8
+    s.dtls_ready = true
+    s.gen = s.gen + 1u64
+    Result<u64, str>.Ok(s.gen)
+}
+
+pub fn conn_fallback_relay(mut s: ConnLinkState) -> Result<u64, str> {
+    if s.provider_id != dtls_provider_awslc() {
+        return Result<u64, str>.Err("conn: unaudited crypto provider rejected")
+    }
+    s.carrier = 1u8
+    s.dtls_ready = false
+    s.gen = s.gen + 1u64
+    Result<u64, str>.Ok(s.gen)
+}
+
+test "p2p_conn_carrier_upgrade_monotonic_gen" {
+    assert conn_contract_id() == "@ferro/net-p2p-conn@1"
+    assert match conn_new(dtls_provider_unaudited(), false) { .Err(_) => true, .Ok(_) => false }
+    let s: ConnLinkState = match conn_new(dtls_provider_awslc(), false) {
+        .Ok(v) => v,
+        .Err(_) => ConnLinkState { carrier: 0u8, gen: 0u64, dtls_ready: false, provider_id: 0u8 },
+    }
+    let g1: u64 = match conn_attach_relay(mut s) { .Ok(g) => g, .Err(_) => 0u64 }
+    assert g1 == 1u64 && s.carrier == 1u8 && !s.dtls_ready
+    assert match conn_upgrade_direct(mut s, true, false) { .Err(_) => true, .Ok(_) => false }
+    let g2: u64 = match conn_upgrade_direct(mut s, true, true) { .Ok(g) => g, .Err(_) => 0u64 }
+    assert g2 == 2u64 && s.carrier == 2u8 && s.dtls_ready
+    let g3: u64 = match conn_fallback_relay(mut s) { .Ok(g) => g, .Err(_) => 0u64 }
+    assert g3 == 3u64 && s.carrier == 1u8 && !s.dtls_ready
+}

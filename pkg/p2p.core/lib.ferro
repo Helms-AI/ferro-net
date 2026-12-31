@@ -1,0 +1,225 @@
+// Ferro Net P2P Core — RFC 7983 demux, strict SSRF IPv4/IPv6 guards, GenId & CT helpers.
+namespace net.p2p.core;
+
+pub fn pcore_contract_id() -> str { "@ferro/net-p2p-core@1" }
+
+pub enum PcoreDemuxKind {
+    Stun,
+    Dtls,
+    TurnChannel,
+    Srtp,
+    Unknown,
+}
+
+@derive(Copy)
+pub struct PcoreGenId {
+    pub index: u32,
+    pub gen: u32,
+}
+
+@derive(Copy)
+pub struct PcoreIpv4 {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+pub fn pcore_demux_first_byte(first: u8) -> PcoreDemuxKind {
+    if first <= 3u8 { return .Stun }
+    if first >= 20u8 && first <= 63u8 { return .Dtls }
+    if first >= 64u8 && first <= 79u8 { return .TurnChannel }
+    if first >= 128u8 && first <= 191u8 { return .Srtp }
+    .Unknown
+}
+
+pub fn pcore_gen_id_new(index: u32, gen: u32) -> PcoreGenId {
+    PcoreGenId { index: index, gen: gen }
+}
+
+pub fn pcore_gen_id_matches(a: PcoreGenId, b: PcoreGenId) -> bool {
+    a.index == b.index && a.gen == b.gen
+}
+
+pub fn pcore_is_blocked_ssrf_ipv4(ip: PcoreIpv4) -> bool {
+    let a: u8 = ip.a
+    let b: u8 = ip.b
+    // 0.0.0.0/8 (unspecified/this network)
+    if a == 0u8 { return true }
+    // 10.0.0.0/8 (RFC 1918)
+    if a == 10u8 { return true }
+    // 100.64.0.0/10 (CGNAT RFC 6598)
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    // 127.0.0.0/8 (loopback)
+    if a == 127u8 { return true }
+    // 169.254.0.0/16 (link-local)
+    if a == 169u8 && b == 254u8 { return true }
+    // 172.16.0.0/12 (RFC 1918)
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    // 192.0.0.0/24, 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay)
+    if a == 192u8 && b == 0u8 && (ip.c == 0u8 || ip.c == 2u8) { return true }
+    if a == 192u8 && b == 88u8 && ip.c == 99u8 { return true }
+    // 192.168.0.0/16 (RFC 1918)
+    if a == 192u8 && b == 168u8 { return true }
+    // 198.18.0.0/15 (benchmarking) & 198.51.100.0/24 (TEST-NET-2)
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return true }
+    if a == 198u8 && b == 51u8 && ip.c == 100u8 { return true }
+    // 203.0.113.0/24 (TEST-NET-3)
+    if a == 203u8 && b == 0u8 && ip.c == 113u8 { return true }
+    // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+    if a >= 224u8 { return true }
+    false
+}
+
+// Fail-closed IPv6 SSRF classifier: allows only public global unicast 2000::/3 (minus special/transition prefixes)
+// plus unwrapped IPv4-mapped ::ffff:0:0/96 and well-known NAT64 64:ff9b::/96.
+pub fn pcore_is_blocked_ssrf_ipv6(bytes16: [u8; 16]) -> bool {
+    let b0: u8 = bytes16[0]
+    let b1: u8 = bytes16[1]
+    let b2: u8 = bytes16[2]
+    let b3: u8 = bytes16[3]
+    // Check ::ffff:0:0/96 (IPv4-mapped IPv6) -> unwrap to IPv4 SSRF rules
+    let z10: bool = true
+    let j: u64 = 0u64
+    while j < 10u64 {
+        if bytes16[j] != 0u8 { z10 = false; break }
+        j = j + 1u64
+    }
+    if z10 && bytes16[10] == 0xffu8 && bytes16[11] == 0xffu8 {
+        return pcore_is_blocked_ssrf_ipv4(PcoreIpv4 {
+            a: bytes16[12], b: bytes16[13], c: bytes16[14], d: bytes16[15],
+        })
+    }
+    // Check 64:ff9b::/96 (well-known NAT64 -> unwrap embedded IPv4; 64:ff9b:1::/48 falls through to blocked)
+    if b0 == 0x00u8 && b1 == 0x64u8 && b2 == 0xffu8 && b3 == 0x9bu8 {
+        let z8: bool = true
+        let k: u64 = 4u64
+        while k < 12u64 {
+            if bytes16[k] != 0u8 { z8 = false; break }
+            k = k + 1u64
+        }
+        if z8 {
+            return pcore_is_blocked_ssrf_ipv4(PcoreIpv4 {
+                a: bytes16[12], b: bytes16[13], c: bytes16[14], d: bytes16[15],
+            })
+        }
+        return true
+    }
+    // Fail-closed: block everything outside global unicast 2000::/3
+    // (automatically blocks ::/96, ::1, ::ffff:0:0:0/96, 100::/64, 64:ff9b:1::/48, fc00::/7, fe80::/10, fec0::/10, ff00::/8, 5f00::/16)
+    if (b0 & 0xe0u8) != 0x20u8 { return true }
+    // Block 2002::/16 (6to4 embedding IPv4)
+    if b0 == 0x20u8 && b1 == 0x02u8 { return true }
+    // Block 2001::/32 (Teredo), 2001:2::/48 (bench), 2001:10::/28 & 2001:20::/28 (ORCHID/v2), 2001:db8::/32 (doc)
+    if b0 == 0x20u8 && b1 == 0x01u8 {
+        if b2 == 0x00u8 && b3 == 0x00u8 { return true }
+        if b2 == 0x00u8 && b3 == 0x02u8 && bytes16[4] == 0u8 && bytes16[5] == 0u8 { return true }
+        if b2 == 0x00u8 && ((b3 & 0xf0u8) == 0x10u8 || (b3 & 0xf0u8) == 0x20u8) { return true }
+        if b2 == 0x0du8 && b3 == 0xb8u8 { return true }
+    }
+    // Block 3fff::/20 (doc RFC 9637)
+    if b0 == 0x3fu8 && b1 == 0xffu8 && (b2 & 0xf0u8) == 0x00u8 { return true }
+    false
+}
+
+pub fn pcore_ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        diff = diff | (a[i].to_u64() ^ b[i].to_u64())
+        i = i + 1u64
+    }
+    diff == 0u64
+}
+
+pub fn pcore_hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let kblk: Bytes = Bytes.with_capacity(64u64)
+    if key.len() > 64u64 {
+        let kh: [u8; 32] = std.hash.sha256(key)
+        let i: u64 = 0u64
+        while i < 32u64 { kblk.push_byte(kh[i]); i = i + 1u64 }
+    } else {
+        let i: u64 = 0u64
+        while i < key.len() { kblk.push_byte(key[i]); i = i + 1u64 }
+    }
+    while kblk.len() < 64u64 { kblk.push_byte(0u8) }
+    let inner: Bytes = Bytes.with_capacity(64u64 + msg.len())
+    let i: u64 = 0u64
+    while i < 64u64 { inner.push_byte(kblk.byte(i) ^ 0x36u8); i = i + 1u64 }
+    let m: u64 = 0u64
+    while m < msg.len() { inner.push_byte(msg[m]); m = m + 1u64 }
+    let ih: [u8; 32] = std.hash.sha256(inner.view_of())
+    let outer: Bytes = Bytes.with_capacity(96u64)
+    let j: u64 = 0u64
+    while j < 64u64 { outer.push_byte(kblk.byte(j) ^ 0x5cu8); j = j + 1u64 }
+    let h: u64 = 0u64
+    while h < 32u64 { outer.push_byte(ih[h]); h = h + 1u64 }
+    std.hash.sha256(outer.view_of())
+}
+
+pub fn pcore_arr32_hex(a: [u8; 32]) -> str {
+    let lut: str = "0123456789abcdef"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b: u64 = a[i].to_u64()
+        out.push_byte(lut.byte(b >> 4u64))
+        out.push_byte(lut.byte(b & 15u64))
+        i = i + 1u64
+    }
+    out
+}
+
+test "p2p_core_demux_ssrf_and_gen_id" {
+    assert pcore_contract_id() == "@ferro/net-p2p-core@1"
+    assert match pcore_demux_first_byte(0u8) { .Stun => true, _ => false }
+    assert match pcore_demux_first_byte(22u8) { .Dtls => true, _ => false }
+    assert match pcore_demux_first_byte(64u8) { .TurnChannel => true, _ => false }
+    assert match pcore_demux_first_byte(128u8) { .Srtp => true, _ => false }
+    assert match pcore_demux_first_byte(199u8) { .Unknown => true, _ => false }
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 10u8, b: 0u8, c: 0u8, d: 1u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 169u8, b: 254u8, c: 169u8, d: 254u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 100u8, b: 64u8, c: 0u8, d: 1u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 172u8, b: 16u8, c: 0u8, d: 1u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 192u8, b: 168u8, c: 1u8, d: 1u8 })
+    assert pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 224u8, b: 0u8, c: 0u8, d: 1u8 })
+    assert !pcore_is_blocked_ssrf_ipv4(PcoreIpv4 { a: 93u8, b: 184u8, c: 216u8, d: 34u8 })
+    // IPv4-mapped IPv6 ::ffff:127.0.0.1 blocked, ::ffff:93.184.216.34 allowed
+    let v4m_lo: [u8; 16] = [0u8; 16]
+    v4m_lo[10] = 0xffu8; v4m_lo[11] = 0xffu8; v4m_lo[12] = 127u8; v4m_lo[15] = 1u8
+    let v4m_pub: [u8; 16] = [0u8; 16]
+    v4m_pub[10] = 0xffu8; v4m_pub[11] = 0xffu8; v4m_pub[12] = 93u8; v4m_pub[13] = 184u8; v4m_pub[14] = 216u8; v4m_pub[15] = 34u8
+    assert pcore_is_blocked_ssrf_ipv6(v4m_lo) && !pcore_is_blocked_ssrf_ipv6(v4m_pub)
+    // Additional fail-closed IPv6 SSRF cases
+    let compat_lo: [u8; 16] = [0u8; 16]
+    compat_lo[12] = 127u8; compat_lo[15] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(compat_lo)
+    let nat64_local: [u8; 16] = [0u8; 16]
+    nat64_local[1] = 0x64u8; nat64_local[2] = 0xffu8; nat64_local[3] = 0x9bu8; nat64_local[5] = 1u8; nat64_local[15] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(nat64_local)
+    let v6_6to4: [u8; 16] = [0u8; 16]
+    v6_6to4[0] = 0x20u8; v6_6to4[1] = 0x02u8; v6_6to4[2] = 0x7fu8; v6_6to4[5] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(v6_6to4)
+    let v6_teredo: [u8; 16] = [0u8; 16]
+    v6_teredo[0] = 0x20u8; v6_teredo[1] = 0x01u8; v6_teredo[15] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(v6_teredo)
+    let v6_doc: [u8; 16] = [0u8; 16]
+    v6_doc[0] = 0x20u8; v6_doc[1] = 0x01u8; v6_doc[2] = 0x0du8; v6_doc[3] = 0xb8u8; v6_doc[15] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(v6_doc)
+    let v6_3fff: [u8; 16] = [0u8; 16]
+    v6_3fff[0] = 0x3fu8; v6_3fff[1] = 0xffu8; v6_3fff[15] = 1u8
+    assert pcore_is_blocked_ssrf_ipv6(v6_3fff)
+    let v6_pub: [u8; 16] = [0u8; 16]
+    v6_pub[0] = 0x26u8; v6_pub[1] = 0x06u8; v6_pub[2] = 0x28u8; v6_pub[3] = 0x00u8
+    v6_pub[4] = 0x02u8; v6_pub[5] = 0x20u8; v6_pub[6] = 0x00u8; v6_pub[7] = 0x01u8
+    v6_pub[8] = 0x02u8; v6_pub[9] = 0x48u8; v6_pub[10] = 0x18u8; v6_pub[11] = 0x93u8
+    v6_pub[12] = 0x25u8; v6_pub[13] = 0xc8u8; v6_pub[14] = 0x19u8; v6_pub[15] = 0x46u8
+    assert !pcore_is_blocked_ssrf_ipv6(v6_pub)
+    let id1: PcoreGenId = pcore_gen_id_new(3u32, 1u32)
+    let id2: PcoreGenId = pcore_gen_id_new(3u32, 2u32)
+    assert pcore_gen_id_matches(id1, id1) && !pcore_gen_id_matches(id1, id2)
+    // RFC 4231 Test Case 2 HMAC-SHA256
+    let mac: [u8; 32] = pcore_hmac_sha256(std.bytes.from_str("Jefe").view_of(), std.bytes.from_str("what do ya want for nothing?").view_of())
+    assert pcore_arr32_hex(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}

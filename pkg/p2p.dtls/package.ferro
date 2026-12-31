@@ -1,0 +1,11 @@
+/// `net.p2p.dtls`: RFC 6347 DTLS 1.2 framing, 64-bit replay window, stateless HVR cookie &
+/// audited-crypto-only gate (`@ferro/net-p2p-dtls@1`).
+Package {
+    name: "net.p2p.dtls"
+    src: "."
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "net.p2p.core" }
+    ]
+}
