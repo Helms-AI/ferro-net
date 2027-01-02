@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "profile": "lib",
+  "name": "Ferro Net",
+  "slug": "ferro-net",
+  "version_files": [
+    "pkg/p2p.conn/package.ferro",
+    "pkg/p2p.core/package.ferro",
+    "pkg/p2p.dtls/package.ferro",
+    "pkg/p2p.ice/package.ferro",
+    "pkg/p2p.pair/package.ferro",
+    "pkg/p2p.relay/package.ferro",
+    "pkg/p2p.sctp/package.ferro",
+    "pkg/p2p.stun/package.ferro",
+    "pkg/p2p.verify/package.ferro",
+    "pkg/p2p/package.ferro",
+    "pkg/p2p/version.ferro"
+  ],
+  "pure_ferro": ["pkg"],
+  "tests": [
+    ["ferro", "check", "."],
+    ["ferro", "test", "."]
+  ]
+}
